@@ -541,6 +541,7 @@ ensure_build_tools() {
       warn "gcc 存在但无法编译 C 程序（可能缺少 libc 头文件），尝试安装编译工具"
       need_install=1
     else
+      warn "无法在 ${test_dir} 写入 C 编译测试文件，跳过 libc 头文件检查"
       return 0
     fi
   fi
@@ -939,6 +940,17 @@ prepare_release_bundle() {
     "${BUNDLE_ROOT}/manifest.json" 2>/dev/null || true)"
   BUNDLE_VERSION="${BUNDLE_VERSION%%$'\n'*}"
   [ -n "${BUNDLE_VERSION}" ] || BUNDLE_VERSION="未知"
+
+  # bundle 名与 SHA 已隐含架构，这里再按 manifest 兜底核对一次，防止
+  # 加速源/镜像拼接出错时把别的架构产物装进来。
+  local bundle_goarch
+  bundle_goarch="$(sed -n 's/.*"goarch"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "${BUNDLE_ROOT}/manifest.json" 2>/dev/null || true)"
+  bundle_goarch="${bundle_goarch%%$'\n'*}"
+  if [ -n "${bundle_goarch}" ] && [ "${bundle_goarch}" != "${ARCH}" ]; then
+    error "release bundle 架构 ${bundle_goarch} 与本机 ${ARCH} 不一致"
+    return 1
+  fi
   ok "release 版本: ${BUNDLE_VERSION}"
   return 0
 }
@@ -1060,16 +1072,39 @@ find_mise() {
   return 1
 }
 
+# mise --version 通常形如 "2026.8.5 linux-x64 (2026-08-12)"。用它核对二进制
+# 自身平台与主机架构是否一致；错架构的 mise 在装过 qemu binfmt 的机器上往往
+# 也能"跑起来"通过 --version，却在真正拉起 Go 工具链时被 ld.so 断言打崩。
+mise_reports_expected_platform() {
+  local output="$1" expected
+  case "${MISE_ARCH}" in
+    x64) expected="linux-x64" ;;
+    arm64) expected="linux-arm64" ;;
+    *) return 0 ;;
+  esac
+  case " ${output} " in
+    *" ${expected} "*) return 0 ;;
+    # 只把"明确报出了另一个已知平台"当作不匹配；输出格式缺失/变化时放行，
+    # 避免误杀导致安装直接失败。
+    *" linux-x64 "*|*" linux-arm64 "*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 install_mise() {
   if find_mise; then
     local v
     v="$("${MISE_BIN}" --version 2>/dev/null || true)"
     v="${v%%$'\n'*}"
-    if [ -n "${v}" ]; then
+    if [ -n "${v}" ] && mise_reports_expected_platform "${v}"; then
       ok "已检测到 mise: ${MISE_BIN} (${v})"
       return 0
     fi
-    warn "检测到的 mise 无法运行，将重新安装: ${MISE_BIN}"
+    if [ -n "${v}" ]; then
+      warn "已检测到的 mise 平台与主机不一致（期望 linux-${MISE_ARCH}），将重新安装: ${MISE_BIN} (${v})"
+    else
+      warn "检测到的 mise 无法运行，将重新安装: ${MISE_BIN}"
+    fi
     MISE_BIN=""
   fi
 
@@ -1133,6 +1168,10 @@ install_mise() {
     error "mise 安装后无法运行: ${target}"
     return 1
   fi
+  if ! mise_reports_expected_platform "${installed}"; then
+    error "mise 安装后平台不匹配（期望 linux-${MISE_ARCH}）: ${installed}"
+    return 1
+  fi
   ok "mise 已安装: ${MISE_BIN} (${installed})"
   return 0
 }
@@ -1173,13 +1212,6 @@ write_systemd_unit() {
   unit_dir="$(dirname "${UNIT_PATH}")"
   mkdir -p "${unit_dir}" || return 1
 
-  local mise_cmd="${MISE_BIN:-mise}"
-  case "${mise_cmd}" in
-    *$'\n'*|*$'\r'*|*'"'*|*'$'*|*'`'*)
-      error "mise 路径包含 systemd 单元不支持的字符: ${mise_cmd}"
-      return 1
-      ;;
-  esac
   local tmp="${UNIT_PATH}.tmp"
   if ! cat > "${tmp}" <<EOF
 [Unit]
@@ -1198,10 +1230,6 @@ TimeoutStopSec=20
 KillMode=mixed
 LimitNOFILE=1048576
 Environment="HTTP_ADDR=:${HTTP_PORT}"
-Environment="MISE_COMMAND=${mise_cmd}"
-Environment="MISE_DATA_DIR=${INSTALL_DIR}/envs/mise"
-Environment="MISE_CONFIG_DIR=${INSTALL_DIR}/envs/mise"
-Environment="AUTCLAW_RUNTIME_PACKAGE_ROOT_DIR=${INSTALL_DIR}/envs/packages"
 Environment="MISE_HIDE_UPDATE_WARNING=1"
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Environment="LANG=C.UTF-8"
@@ -1226,10 +1254,6 @@ start_nohup() {
   (
     cd "${INSTALL_DIR}" || exit 1
     export HTTP_ADDR=":${HTTP_PORT}"
-    export MISE_COMMAND="${MISE_BIN:-mise}"
-    export MISE_DATA_DIR="${INSTALL_DIR}/envs/mise"
-    export MISE_CONFIG_DIR="${INSTALL_DIR}/envs/mise"
-    export AUTCLAW_RUNTIME_PACKAGE_ROOT_DIR="${INSTALL_DIR}/envs/packages"
     export MISE_HIDE_UPDATE_WARNING=1
     export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     export LANG="${LANG:-C.UTF-8}"
@@ -1415,9 +1439,17 @@ run_docker_install() {
       die "本地不存在镜像 ${IMAGE}，无法跳过拉取"
     fi
   else
-    if ! docker pull "${IMAGE}"; then
+    if ! docker pull --platform "linux/${ARCH}" "${IMAGE}"; then
       die "镜像拉取失败。请检查网络或设置 AUTCLAW_IMAGE / AUTCLAW_SKIP_PULL。"
     fi
+  fi
+
+  # 显式核对镜像架构：错架构镜像会走模拟层，Go 静态主体能起，但 mise 等
+  # glibc 动态链接程序可能直接被 ld.so 断言打崩。
+  local image_arch
+  image_arch="$(docker image inspect --format '{{.Architecture}}' "${IMAGE}" 2>/dev/null || true)"
+  if [ -n "${image_arch}" ] && [ "${image_arch}" != "${ARCH}" ]; then
+    die "镜像架构 ${image_arch} 与本机 ${ARCH} 不一致；继续运行会走模拟层，mise 等动态链接程序可能直接崩溃"
   fi
 
   if ensure_base_tools 0; then
@@ -1448,6 +1480,7 @@ run_docker_install() {
   local -a args=(
     run -d
     --name "${CONTAINER_NAME}"
+    --platform "linux/${ARCH}"
     --restart unless-stopped
     --network bridge
     -p "${HTTP_PORT}:8200"
