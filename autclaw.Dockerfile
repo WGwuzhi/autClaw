@@ -10,7 +10,7 @@
 # and gcc/libc6-dev/make (cgo build of Go plugins, see below).
 FROM debian:trixie-slim
 
-ARG MISE_VERSION=2026.10.19
+ARG MISE_VERSION=2026.12.6
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
